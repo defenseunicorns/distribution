@@ -16,9 +16,10 @@ import (
 // ocischemaManifestHandler is a ManifestHandler that covers ocischema manifests.
 type ocischemaManifestHandler struct {
 	repository   distribution.Repository
-	blobStore    distribution.BlobStore
+	blobStore    *linkedBlobStore
 	ctx          context.Context
 	manifestURLs manifestURLs
+	references   ReferenceService
 }
 
 var _ ManifestHandler = &ocischemaManifestHandler{}
@@ -46,14 +47,35 @@ func (ms *ocischemaManifestHandler) Put(ctx context.Context, manifest distributi
 		return "", err
 	}
 
-	mt, payload, err := m.Payload()
+	mt, payload, err := manifest.Payload()
 	if err != nil {
 		return "", err
 	}
 
-	revision, err := ms.blobStore.Put(ctx, mt, payload)
+	return putManifest(ctx, ms.blobStore, ms.references, manifest, mt, payload)
+}
+
+func putManifest(ctx context.Context, blobStore *linkedBlobStore, references ReferenceService, manifest distribution.Manifest, mediaType string, payload []byte) (digest.Digest, error) {
+	referrer, ok := manifest.(distribution.Referrer)
+	if !ok || referrer.Subject() == nil {
+		revision, err := blobStore.Put(ctx, mediaType, payload)
+		if err != nil {
+			dcontext.GetLogger(ctx).Errorf("error putting payload into blobstore: %v", err)
+			return "", err
+		}
+		return revision.Digest, nil
+	}
+
+	revision, err := blobStore.put(ctx, mediaType, payload)
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error putting payload into blobstore: %v", err)
+		return "", err
+	}
+
+	if err := references.Link(ctx, referrer.Type(), revision.Digest, referrer.Subject().Digest); err != nil {
+		return "", err
+	}
+	if err := blobStore.publish(ctx, revision); err != nil {
 		return "", err
 	}
 
