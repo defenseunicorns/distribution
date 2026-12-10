@@ -146,6 +146,41 @@ func setupRegistry(tlsCfg *registryTLSConfig, addr string) (*Registry, error) {
 	return NewRegistry(context.Background(), config)
 }
 
+func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
+	for _, tc := range []struct {
+		name, remote, realm, wantErr string
+	}{
+		{"missing upstream", "", "https://issuer.example", "proxy.remoteurl"},
+		{"HTTP upstream", "http://registry.example", "https://issuer.example", "proxy.remoteurl"},
+		{"invalid realm", "https://registry.example", "https://issuer.example?secret", "proxy.trustedrealms[0]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &configuration.Configuration{
+				Proxy: configuration.Proxy{RemoteURL: tc.remote, TrustedRealms: []string{tc.realm}},
+			}
+			_, err := NewRegistry(t.Context(), cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("expected an error identifying %s without exposing credentials, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestRegistryReadHeaderTimeout(t *testing.T) {
+	registry, err := setupRegistry(nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.Shutdown(t.Context())
+
+	if got := registry.server.ReadHeaderTimeout; got != 5*time.Second {
+		t.Errorf("ReadHeaderTimeout = %v, want 5s", got)
+	}
+	if got := registry.server.ReadTimeout; got != 0 {
+		t.Errorf("ReadTimeout = %v, want 0 for blob uploads", got)
+	}
+}
+
 func TestGracefulShutdown(t *testing.T) {
 	addr := freeTCPAddr(t)
 	registry, err := setupRegistry(nil, addr)

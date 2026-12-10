@@ -109,8 +109,8 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	}
 
 	// Register the handler dispatchers.
-	app.register(v2.RouteNameBase, func(ctx *Context, r *http.Request) http.Handler {
-		return http.HandlerFunc(apiBase)
+	app.register(v2.RouteNameBase, func(_ *Context, r *http.Request, w http.ResponseWriter) {
+		apiBase(w, r)
 	})
 	app.register(v2.RouteNameManifest, manifestDispatcher)
 	app.register(v2.RouteNameCatalog, catalogDispatcher)
@@ -519,6 +519,10 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 		sinks = append(sinks, endpoint)
 	}
 
+	if len(sinks) == 0 {
+		return
+	}
+
 	// NOTE(stevvooe): Moving to a new queuing implementation is as easy as
 	// replacing broadcaster with a rabbitmq implementation. It's recommended
 	// that the registry instances also act as the workers to keep deployment
@@ -704,11 +708,8 @@ func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	app.router.ServeHTTP(w, r)
 }
 
-// dispatchFunc takes a context and request and returns a constructed handler
-// for the route. The dispatcher will use this to dynamically create request
-// specific handlers for each endpoint without creating a new router for each
-// request.
-type dispatchFunc func(ctx *Context, r *http.Request) http.Handler
+// dispatchFunc handles a routed request using the prepared request context.
+type dispatchFunc func(ctx *Context, r *http.Request, w http.ResponseWriter)
 
 // TODO(stevvooe): dispatchers should probably have some validation error
 // chain with proper error reporting.
@@ -781,11 +782,16 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 
-			// assign and decorate the authorized repository with an event bridge.
-			context.Repository, context.RepositoryRemover = notifications.Listen(
-				repository,
-				context.App.repoRemover,
-				app.eventBridge(context, r))
+			if app.events.sink != nil {
+				// assign and decorate the authorized repository with an event bridge.
+				context.Repository, context.RepositoryRemover = notifications.Listen(
+					repository,
+					context.App.repoRemover,
+					app.eventBridge(context, r))
+			} else {
+				context.Repository = repository
+				context.RepositoryRemover = context.App.repoRemover
+			}
 
 			context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
 			if err != nil {
@@ -795,7 +801,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			}
 		}
 
-		dispatch(context, r).ServeHTTP(w, r)
+		dispatch(context, r, w)
 	})
 }
 
@@ -848,21 +854,10 @@ func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 		"vars.digest",
 		"vars.uuid"))
 
-	context := &Context{
+	return &Context{
 		App:     app,
 		Context: ctx,
 	}
-
-	if app.httpHost.Scheme != "" && app.httpHost.Host != "" {
-		// A "host" item in the configuration takes precedence over
-		// X-Forwarded-Proto and X-Forwarded-Host headers, and the
-		// hostname in the request.
-		context.urlBuilder = v2.NewURLBuilder(&app.httpHost, false)
-	} else {
-		context.urlBuilder = v2.NewURLBuilderFromRequest(r, app.Config.HTTP.RelativeURLs)
-	}
-
-	return context
 }
 
 // authorized checks if the request can proceed with access to the requested
@@ -946,7 +941,7 @@ func (app *App) eventBridge(ctx *Context, r *http.Request) notifications.Listene
 	}
 	request := notifications.NewRequestRecord(dcontext.GetRequestID(ctx), r)
 
-	return notifications.NewBridge(ctx.urlBuilder, app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
+	return notifications.NewBridge(ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
 }
 
 // nameRequired returns true if the route requires a name.
